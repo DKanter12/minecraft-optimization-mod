@@ -1,0 +1,40 @@
+{
+	"schemaVersion": 1,
+	"id": "mc2optimizer",
+	"version": "${version}",
+	"name": "MC2 Optimizer",
+	"description": "Мод на лютую оптимизацию — основа модпака Minecraft 2.0. Прегенерация чанков (квадрат ~96x96 на старте + фронт '1 пройденный чанк = 1 новый'), контроль давления на RAM, троттлинг AI мобов, пропуск тиков далёких сущностей, отсечение рендера далёких сущностей и кап частиц на клиенте.",
+	"authors": [
+		"Dima"
+	],
+	"contact": {},
+	"license": "CC0-1.0",
+	"icon": "assets/mc2optimizer/icon.png",
+	"environment": "*",
+	"entrypoints": {
+		"main": [
+			"com.example.MC2Optimizer"
+		],
+		"client": [
+			"com.example.client.MC2OptimizerClient"
+		]
+	},
+	"mixins": [
+		"mc2optimizer.mixins.json",
+		{
+			"config": "mc2optimizer.client.mixins.json",
+			"environment": "client"
+		}
+	],
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~1.20.1",
+		"java": ">=17",
+		"fabric-api": "*"
+	},
+	"suggests": {
+		"c2me": "*",
+		"lithium": "*",
+		"krypton": "*"
+	}
+}

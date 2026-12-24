@@ -1,0 +1,123 @@
+package com.example.config;
+
+import com.example.MC2Optimizer;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import net.fabricmc.loader.api.FabricLoader;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+/**
+ * Конфиг MC2 Optimizer. Хранится в config/mc2optimizer.json.
+ * Все значения можно менять без пересборки (перезагрузка — рестарт сервера/мира).
+ */
+public class ModConfig {
+	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+	private static volatile ModConfig INSTANCE = new ModConfig();
+
+	public static ModConfig get() {
+		return INSTANCE;
+	}
+
+	/** Система прегенерации чанков. */
+	public static class PregenConfig {
+		/** Главный переключатель прегенерации. */
+		public boolean enabled = true;
+		/** Радиус квадрата (в чанках) вокруг спавна при старте мира. 48 => квадрат ~96x96 чанков. */
+		public int initialSquareRadius = 48;
+		/** Сколько чанков может генерироваться одновременно (при NORMAL-давлении на память). */
+		public int maxConcurrentChunks = 8;
+		/** Принцип "1 чанк пройден игроком = 1 чанк сгенерирован на фронте прегенерации". */
+		public boolean frontierEnabled = true;
+		/** Доля использования RAM (0..1), при которой генерация замедляется в 4 раза. */
+		public double memorySlowThreshold = 0.85;
+		/** Доля использования RAM (0..1), при которой генерация полностью останавливается. */
+		public double memoryPauseThreshold = 0.95;
+		/** Период семплирования памяти фоновым потоком, мс. */
+		public long memorySampleIntervalMs = 1000;
+	}
+
+	/** Троттлинг AI мобов по расстоянию до ближайшего игрока. */
+	public static class AiConfig {
+		public boolean throttleEnabled = true;
+		/** До этой дистанции AI работает каждый тик (без потерь). */
+		public double nearDistance = 32;
+		/** Дальше этой дистанции AI работает с интервалом farInterval. */
+		public double farDistance = 64;
+		/** Интервал тиков AI между nearDistance и farDistance. */
+		public int midInterval = 2;
+		/** Интервал тиков AI дальше farDistance. */
+		public int farInterval = 4;
+	}
+
+	/** Пропуск тиков далёких сущностей (TPS-буст на сервере). */
+	public static class EntityConfig {
+		public boolean tickSkipEnabled = true;
+		/** До этой дистанции сущности тикают каждый тик. */
+		public double nearDistance = 64;
+		/** Граница между midInterval и farInterval. */
+		public double midDistance = 128;
+		/** Интервал тиков между nearDistance и midDistance. */
+		public int midInterval = 2;
+		/** Интервал тиков дальше midDistance. */
+		public int farInterval = 4;
+	}
+
+	/** Клиентские оптимизации FPS. */
+	public static class ClientConfig {
+		/** Отсечение рендера далёких сущностей. */
+		public boolean entityCullingEnabled = true;
+		/** Базовая дистанция отсечения (блоков). Мелкие сущности отсекаются раньше. */
+		public double entityCullDistance = 96;
+		/** Отсекать ли других игроков (по умолчанию нет, чтобы не ломать PvP). */
+		public boolean cullPlayers = false;
+		/** Кап частиц при низком FPS. */
+		public boolean particleCapEnabled = true;
+		/** Ниже этого FPS включается агрессивный кап частиц. */
+		public int particleFpsThreshold = 45;
+		/** Максимум частиц при низком FPS. */
+		public int particleCap = 1500;
+	}
+
+	public PregenConfig pregen = new PregenConfig();
+	public AiConfig ai = new AiConfig();
+	public EntityConfig entities = new EntityConfig();
+	public ClientConfig client = new ClientConfig();
+
+	/** Ручная пауза прегенерации (/mc2 pause). В файл не сохраняется. */
+	public transient volatile boolean manuallyPaused = false;
+
+	private static Path file() {
+		return FabricLoader.getInstance().getConfigDir().resolve("mc2optimizer.json");
+	}
+
+	public static void load() {
+		Path path = file();
+		try {
+			if (Files.exists(path)) {
+				ModConfig loaded = GSON.fromJson(Files.readString(path), ModConfig.class);
+				if (loaded != null) {
+					if (loaded.pregen == null) loaded.pregen = new PregenConfig();
+					if (loaded.ai == null) loaded.ai = new AiConfig();
+					if (loaded.entities == null) loaded.entities = new EntityConfig();
+					if (loaded.client == null) loaded.client = new ClientConfig();
+					INSTANCE = loaded;
+					MC2Optimizer.LOGGER.info("[MC2] Конфиг загружен из {}", path);
+					return;
+				}
+			}
+		} catch (Exception e) {
+			MC2Optimizer.LOGGER.warn("[MC2] Не удалось прочитать конфиг, использую значения по умолчанию", e);
+		}
+		save();
+	}
+
+	public static void save() {
+		try {
+			Files.writeString(file(), GSON.toJson(INSTANCE));
+		} catch (Exception e) {
+			MC2Optimizer.LOGGER.warn("[MC2] Не удалось сохранить конфиг", e);
+		}
+	}
+}
