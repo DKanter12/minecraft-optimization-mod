@@ -35,6 +35,7 @@
 	"suggests": {
 		"c2me": "*",
 		"lithium": "*",
-		"krypton": "*"
+		"krypton": "*",
+		"modernfix": "*"
 	}
 }

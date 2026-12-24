@@ -17,9 +17,10 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  * дальше entityCullDistance (по умолчанию 96 блоков) сущность не рисуется вообще.
  * Мелкие сущности (дроп, мелкие мобы) отсекаются ещё раньше — их всё равно не видно.
  *
- * Никогда не отсекаются: игроки (если cullPlayers=false), Эндер-дракон, молнии.
+ * Никогда не отсекаются: игроки (если cullPlayers=false), Эндер-дракон, молнии,
+ * светящиеся сущности (glowing effect) и сущности с огромным хитбоксом (боссы, транспорт).
  */
-@Mixin(EntityRenderDispatcher.class)
+@Mixin(value = EntityRenderDispatcher.class, priority = 1100)
 public class EntityCullingMixin {
 
 	@Inject(method = "shouldRender", at = @At("HEAD"), cancellable = true)
@@ -32,12 +33,15 @@ public class EntityCullingMixin {
 		if (entity instanceof Player && !cfg.cullPlayers) {
 			return;
 		}
-		if (entity instanceof EnderDragon || entity instanceof LightningBolt) {
+		if (entity instanceof EnderDragon || entity instanceof LightningBolt || entity.isCurrentlyGlowing()) {
 			return;
 		}
 
 		double maxDistance = cfg.entityCullDistance;
 		double size = (double) entity.getBbWidth() * entity.getBbHeight();
+		if (size > 16.0) {
+			return; // огромные сущности (боссы и т.п.) видны издалека — не куллим
+		}
 		if (size < 0.6) {
 			maxDistance *= 0.55; // дроп, снежки, мелкие мобы
 		} else if (size < 2.0) {

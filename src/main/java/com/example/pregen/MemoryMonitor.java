@@ -4,6 +4,7 @@ import com.example.MC2Optimizer;
 import com.example.config.ModConfig;
 
 import java.lang.management.ManagementFactory;
+import java.lang.management.MemoryUsage;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -28,6 +29,8 @@ public final class MemoryMonitor {
 	}
 
 	private final AtomicReference<Pressure> pressure = new AtomicReference<>(Pressure.NORMAL);
+	/** Гистерезис возобновления: 10 процентных пунктов. */
+	private static final double RESUME_MARGIN = 0.10;
 	private volatile double usage = 0.0;
 	private volatile boolean running = false;
 	private Thread thread;
@@ -60,11 +63,10 @@ public final class MemoryMonitor {
 				double u = sample();
 				usage = u;
 				ModConfig.PregenConfig cfg = ModConfig.get().pregen;
-				Pressure now = u >= cfg.memoryPauseThreshold ? Pressure.PAUSED
-						: u >= cfg.memorySlowThreshold ? Pressure.SLOW : Pressure.NORMAL;
+				Pressure now = nextPressure(before, u, cfg.memorySlowThreshold, cfg.memoryPauseThreshold);
 				if (now != before) {
 					pressure.set(now);
-					MC2Optimizer.LOGGER.info("[MC2] Давление на память: {} (использование {}%)", now,
+					MC2Optimizer.LOGGER.info("[MC2] Давление на память: {} (heap {}%)", now,
 							String.format("%.1f", u * 100));
 				}
 				Thread.sleep(Math.max(200L, cfg.memorySampleIntervalMs));
@@ -76,23 +78,42 @@ public final class MemoryMonitor {
 		}
 	}
 
-	private double sample() {
-		double system = -1.0;
-		try {
-			var osBean = ManagementFactory.getOperatingSystemMXBean();
-			if (osBean instanceof com.sun.management.OperatingSystemMXBean sun) {
-				long total = sun.getTotalMemorySize();
-				long free = sun.getFreeMemorySize();
-				if (total > 0) {
-					system = 1.0 - (double) free / (double) total;
+	/** Гистерезис RESUME_MARGIN: выход из состояния только когда использование упало на 10 п.п. ниже порога — иначе будет дребезг пауза/возобновление. */
+	private static Pressure nextPressure(Pressure before, double usage, double slow, double pause) {
+		switch (before) {
+			case PAUSED:
+				if (usage >= pause - RESUME_MARGIN) {
+					return Pressure.PAUSED;
 				}
-			}
-		} catch (Throwable ignored) {
-			// нет com.sun.management — падаем на heap
+				return usage >= slow ? Pressure.SLOW : Pressure.NORMAL;
+			case SLOW:
+				if (usage >= pause) {
+					return Pressure.PAUSED;
+				}
+				if (usage < slow - RESUME_MARGIN) {
+					return Pressure.NORMAL;
+				}
+				return Pressure.SLOW;
+			default:
+				if (usage >= pause) {
+					return Pressure.PAUSED;
+				}
+				return usage >= slow ? Pressure.SLOW : Pressure.NORMAL;
 		}
-		Runtime rt = Runtime.getRuntime();
-		double heap = (double) (rt.totalMemory() - rt.freeMemory()) / Math.max(1L, rt.maxMemory());
-		return Math.max(system, heap);
+	}
+
+	/**
+	 * Heap — основной сигнал: worldgen аллоцирует именно в куче JVM.
+	 * Системную RAM намеренно НЕ используем: на Linux page cache выглядит как
+	 * "90% занято" при куче свободной памяти, а на shared-хостинге шумят соседи.
+	 */
+	private double sample() {
+		MemoryUsage heap = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage();
+		long max = heap.getMax();
+		if (max <= 0) {
+			return 0.0;
+		}
+		return (double) heap.getUsed() / (double) max;
 	}
 
 	public Pressure pressure() {

@@ -16,12 +16,14 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  *
  * Гарантии адекватности:
  *  - рядом (<= nearDistance, по умолчанию 32 блока) — AI тикает КАЖДЫЙ тик;
- *  - моб с активной целью (бой) — не троттлится никогда;
+ *  - моб с активной целью (бой), на поводке или недавно получивший урон — не троттлится;
  *  - моб с пассажирами / без AI — не троттлится;
  *  - при дефиците RAM интервалы удваиваются;
  *  - счётчики сдвинуты на getId(), чтобы мобы не тикали синхронно "пачкой".
+ *
+ * Приоритет 1100 — инжектимся ПОСLE дефолтных mixin'ов (Lithium/C2ME).
  */
-@Mixin(Mob.class)
+@Mixin(value = Mob.class, priority = 1100)
 public abstract class MobAiThrottleMixin {
 
 	@Inject(method = "serverAiStep", at = @At("HEAD"), cancellable = true)
@@ -33,6 +35,9 @@ public abstract class MobAiThrottleMixin {
 		Mob self = (Mob) (Object) this;
 		if (self.isNoAi() || self.getTarget() != null || !self.getPassengers().isEmpty()) {
 			return;
+		}
+		if (self.hurtTime > 0 || self.isLeashed()) {
+			return; // бой / поводок — полный AI
 		}
 		if (self.level().isClientSide) {
 			return;

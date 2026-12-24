@@ -30,10 +30,10 @@ public class ModConfig {
 		public int maxConcurrentChunks = 8;
 		/** Принцип "1 чанк пройден игроком = 1 чанк сгенерирован на фронте прегенерации". */
 		public boolean frontierEnabled = true;
-		/** Доля использования RAM (0..1), при которой генерация замедляется в 4 раза. */
-		public double memorySlowThreshold = 0.85;
-		/** Доля использования RAM (0..1), при которой генерация полностью останавливается. */
-		public double memoryPauseThreshold = 0.95;
+		/** Доля использования heap (0..1), при которой генерация замедляется в 4 раза. */
+		public double memorySlowThreshold = 0.80;
+		/** Доля использования heap (0..1), при которой генерация полностью останавливается. */
+		public double memoryPauseThreshold = 0.90;
 		/** Период семплирования памяти фоновым потоком, мс. */
 		public long memorySampleIntervalMs = 1000;
 	}

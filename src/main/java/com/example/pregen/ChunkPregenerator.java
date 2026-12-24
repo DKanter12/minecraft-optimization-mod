@@ -21,6 +21,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -224,7 +225,9 @@ public final class ChunkPregenerator {
 		inFlight.incrementAndGet();
 		try {
 			level.getChunkSource().addRegionTicket(TICKET, pos, 0, pos);
-			level.getChunkSource().getChunkFuture(pos.x, pos.z, ChunkStatus.FULL, true)
+			var future = level.getChunkSource().getChunkFuture(pos.x, pos.z, ChunkStatus.FULL, true);
+			// Страховка от ванильной гонки ChunkHolder (future может не завершиться никогда -> утечка):
+			future.completeOnTimeout(null, 30L, TimeUnit.SECONDS)
 					.whenComplete((either, error) -> server.execute(() -> {
 						try {
 							level.getChunkSource().removeRegionTicket(TICKET, pos, 0, pos);
@@ -232,10 +235,12 @@ public final class ChunkPregenerator {
 							MC2Optimizer.LOGGER.warn("[MC2] Не удалось снять тикет для {}", pos, t);
 						}
 						inFlight.decrementAndGet();
-						if (error == null && either != null && either.left().isPresent()) {
-							generated.incrementAndGet();
-						} else if (error != null) {
+						if (error != null) {
 							MC2Optimizer.LOGGER.warn("[MC2] Ошибка генерации чанка {}", pos, error);
+						} else if (either != null && either.left().isPresent()) {
+							generated.incrementAndGet();
+						} else if (either == null) {
+							MC2Optimizer.LOGGER.debug("[MC2] Таймаут ожидания чанка {} — тикет снят, повторим позже", pos);
 						}
 					}));
 		} catch (Throwable t) {
