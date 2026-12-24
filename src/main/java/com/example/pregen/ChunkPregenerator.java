@@ -2,9 +2,13 @@ package com.example.pregen;
 
 import com.example.MC2Optimizer;
 import com.example.config.ModConfig;
+import com.example.mixin.ServerChunkCacheAccessor;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ChunkLevel;
+import net.minecraft.server.level.FullChunkStatus;
+import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.TicketType;
@@ -66,6 +70,17 @@ public final class ChunkPregenerator {
 	 * Свет и FULL-конверсия быстро доделаются при обычной загрузке, когда игрок придёт.
 	 */
 	private static final ChunkStatus TARGET_STATUS = ChunkStatus.FEATURES;
+
+	/**
+	 * Дистанция тикета, дающая уровень FEATURES.
+	 * {@code addRegionTicket} считает ticketLevel = byStatus(FULL) - distance = 33 - distance.
+	 * Нам нужен ticketLevel = byStatus(FEATURES) = 34: чанк генерится "вхолодную" до FEATURES/
+	 * INITIALIZE_LIGHT, БЕЗ расчёта света, спавна, конверсии в LevelChunk и без симуляции
+	 * (isEntityTicking(34) = isBlockTicking(34) = false). Отсюда distance = 33 - 34 = -1.
+	 * Именно так прегенерация остаётся "просто генерацией", а не живой прогрузкой.
+	 */
+	private static final int PREGEN_TICKET_DISTANCE =
+			ChunkLevel.byStatus(FullChunkStatus.FULL) - ChunkLevel.byStatus(TARGET_STATUS);
 
 	private static final int MAX_RETRIES = 3;
 	private static final int MAX_FRONTIER_QUEUE = 4096;
@@ -342,20 +357,27 @@ public final class ChunkPregenerator {
 
 	private void request(Task task) {
 		ChunkPos pos = task.pos();
-		LevelChunk loaded = level.getChunkSource().getChunkNow(pos.x, pos.z);
+		ServerChunkCache source = level.getChunkSource();
+		LevelChunk loaded = source.getChunkNow(pos.x, pos.z);
 		if (loaded != null) {
 			skippedExisting.incrementAndGet();
 			return;
 		}
 		inFlight.incrementAndGet();
+		// duck-typing: ServerChunkCache реализует accessor через mixin
+		ServerChunkCacheAccessor accessor = (ServerChunkCacheAccessor) source;
 		try {
-			level.getChunkSource().addRegionTicket(TICKET, pos, 0, pos);
-			level.getChunkSource().getChunkFuture(pos.x, pos.z, TARGET_STATUS, true)
+			// Тикет уровня FEATURES (34) держит чанк "вхолодную": террейн+декор, без света/спавна/
+			// FULL-конверсии и без симуляции. Снимем его, как только генерация завершится.
+			source.addRegionTicket(TICKET, pos, PREGEN_TICKET_DISTANCE, pos);
+			// getChunkFutureMainThread — БЕЗ managedBlock: generation реально асинхронна на worker-потоках
+			// (публичный getChunkFuture блокировал бы серверный тик до конца генерации — отсюда и были лаги).
+			accessor.mc2$getChunkFutureMainThread(pos.x, pos.z, TARGET_STATUS, true)
 					// страховка от ванильной гонки ChunkHolder (future может не завершиться -> утечка)
 					.completeOnTimeout(null, FUTURE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
 					.whenComplete((either, error) -> server.execute(() -> {
 						try {
-							level.getChunkSource().removeRegionTicket(TICKET, pos, 0, pos);
+							source.removeRegionTicket(TICKET, pos, PREGEN_TICKET_DISTANCE, pos);
 						} catch (Throwable t) {
 							MC2Optimizer.LOGGER.warn("[MC2] Не удалось снять тикет для {}", pos, t);
 						}
