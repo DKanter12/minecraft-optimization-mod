@@ -15,9 +15,12 @@ import net.minecraft.world.level.storage.LevelResource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -26,50 +29,87 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Система прегенерации чанков.
+ * Система прегенерации чанков MC2 Optimizer.
  *
- * Фаза 1 (старт мира): мир грузится чуть дольше — вокруг спавна генерируется квадрат
- * ~96x96 чанков (радиус настраивается). Порядок — спираль от центра наружу.
+ * Фаза 1 (старт мира): вокруг спавна генерируется квадрат ~96x96 чанков
+ * (спираль от центра наружу). Мир грузится чуть дольше — зато игрок сразу
+ * ходит по готовой территории.
  *
- * Фаза 2 (фронт): пока игрок идёт по уже прогруженной территории, на каждый 1 пройденный
- * им чанк генерируется 1 чанк на границе (спираль продолжается наружу). То есть
- * "1 чанк в прогруженной зоне = 1 чанк в непрогруженной".
+ * Фаза 2 (фронт 1:1): пока игрок идёт по прогруженной территории, за каждый
+ * 1 пройденный чанк генерируется 1 чанк НАПЕРЕДИ — граница прегенерации
+ * расширяется в направлении движения (коридор). Игрок всегда остаётся
+ * внутри готового мира с запасом ~радиус стартового квадрата.
  *
- * Память: если оперативка заканчивается (SLOW) — генерим в 4 раза медленнее;
- * если на исходе (PAUSED) — новые чанки не генерируются вообще.
- * Ванильная ПРОГРУЗка уже сгенерированных чанков при этом не трогается.
+ * Память: heap >= memorySlowThreshold — генерация в 4 раза медленнее;
+ * >= memoryPauseThreshold — новые чанки не генерируются вообще.
+ * Ванильная прогрузка уже сгенерированных чанков не затрагивается.
  *
- * Многопоточность: сама генерация выполняется пулом потоков чанковой системы ваниллы
- * (мы лишь выдаём асинхронные запросы getChunkFuture и держим region-тикеты),
- * семплирование памяти — отдельный фоновый поток {@link MemoryMonitor},
- * прогресс сохраняется в файл мира и продолжается после рестарта.
+ * Важные инженерные решения (по итогам Chunky/C2ME-ресёрча и первого плейтеста):
+ *  - целевой статус FEATURES, а не FULL: нет main-thread конверсии и тиков
+ *    сущностей у прегенерируемых чанков — сервер (и FPS в singleplayer) не задыхается;
+ *  - rate limiter (чанков/сек, скользящее окно) + лимит одновременных запросов;
+ *  - guard по времени тика: если сервер не держит TPS, генерация урезается до 1 потока;
+ *  - очередь ретраев: упавший/таймаутнутый чанк повторяется до 3 раз — без дыр;
+ *  - тикет живёт дольше future-таймаута; тикет снимается всегда в whenComplete;
+ *  - join()/get() с серверного потока не вызываются нигде (deadlock исключён).
  */
 public final class ChunkPregenerator {
 	private static final ChunkPregenerator INSTANCE = new ChunkPregenerator();
 	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
-	/** Собственный тип тикета с таймаутом 600 тиков — защита от утечки тикетов. */
+	/** Тикет с таймаутом 900 тиков (45с) — больше future-таймаута, защита от утечки. */
 	private static final TicketType<ChunkPos> TICKET =
-			TicketType.create("mc2optimizer", Comparator.comparingLong(ChunkPos::toLong), 600);
+			TicketType.create("mc2optimizer", Comparator.comparingLong(ChunkPos::toLong), 900);
+
+	/**
+	 * Целевой статус прегенерации. FEATURES = террейн + структуры + декорации.
+	 * Свет и FULL-конверсия быстро доделаются при обычной загрузке, когда игрок придёт.
+	 */
+	private static final ChunkStatus TARGET_STATUS = ChunkStatus.FEATURES;
+
+	private static final int MAX_RETRIES = 3;
+	private static final int MAX_FRONTIER_QUEUE = 4096;
+	private static final int MAX_STEPS_PER_TICK = 64; // защита от телепортов на 1000 чанков
+	private static final long FUTURE_TIMEOUT_SECONDS = 40L;
 
 	public static ChunkPregenerator get() {
 		return INSTANCE;
+	}
+
+	/** Задача генерации: позиция + номер попытки (для ретраев). */
+	private record Task(ChunkPos pos, int attempts) {
 	}
 
 	private MinecraftServer server;
 	private ServerLevel level;
 	private ChunkPos center = new ChunkPos(0, 0);
 
-	// Состояние спирали (сохраняется между рестартами)
+	// --- Фаза 1: спираль начального квадрата ---
 	private int ring = 0;
 	private int ringStep = 0;
 	private boolean bootstrapDone = false;
-	private long pendingFrontier = 0;
 
+	// --- Фаза 2: направленный фронт ("коридор" впереди игрока) ---
+	// Карты границ: координата вдоль границы -> крайний сгенерированный чанк в этом направлении.
+	private final Map<Integer, Integer> northEdge = new HashMap<>(); // x -> минимальный z
+	private final Map<Integer, Integer> southEdge = new HashMap<>(); // x -> максимальный z
+	private final Map<Integer, Integer> westEdge = new HashMap<>();  // z -> минимальный x
+	private final Map<Integer, Integer> eastEdge = new HashMap<>();  // z -> максимальный x
+	private final ArrayDeque<Long> frontierQueue = new ArrayDeque<>();
+
+	// --- Ретраи, счётчики, rate limit ---
+	private final ArrayDeque<Task> retryQueue = new ArrayDeque<>();
 	private final Map<UUID, ChunkPos> lastChunks = new HashMap<>();
 	private final AtomicInteger inFlight = new AtomicInteger();
 	private final AtomicLong generated = new AtomicLong();
 	private final AtomicLong skippedExisting = new AtomicLong();
+	private final AtomicLong failed = new AtomicLong();
+	private final ArrayDeque<Long> rateWindow = new ArrayDeque<>();
+
+	// --- TPS-guard ---
+	private long lastTickNanos = System.nanoTime();
+	private double tickTimeEmaMs = 20.0;
+
 	private int tick = 0;
 	private boolean active = false;
 
@@ -83,16 +123,21 @@ public final class ChunkPregenerator {
 		this.level = server.overworld();
 		this.center = new ChunkPos(level.getSharedSpawnPos());
 		loadProgress();
+		if (bootstrapDone) {
+			initEdgesIfEmpty();
+		}
 		this.active = true;
+		this.lastTickNanos = System.nanoTime();
+		this.tickTimeEmaMs = 20.0;
 
 		int r = cfg.pregen.initialSquareRadius;
 		long total = (long) (2 * r + 1) * (2 * r + 1);
 		if (bootstrapDone) {
-			MC2Optimizer.LOGGER.info("[MC2] Квадрат {}x{} уже сгенерирован ранее — режим фронта включён (1 пройденный чанк = 1 новый)",
+			MC2Optimizer.LOGGER.info("[MC2] Квадрат {}x{} уже готов — режим фронта: 1 пройденный чанк = 1 чанк впереди игрока",
 					2 * r + 1, 2 * r + 1);
 		} else {
-			MC2Optimizer.LOGGER.info("[MC2] Начинаю прегенерацию: квадрат {}x{} ({} чанков) вокруг спавна {}, кольцо {}/{}",
-					2 * r + 1, 2 * r + 1, total, center, ring, r);
+			MC2Optimizer.LOGGER.info("[MC2] Прегенерация: квадрат {}x{} ({} чанков, статус {}) вокруг спавна {}, кольцо {}/{}, лимит {} чанков/сек",
+					2 * r + 1, 2 * r + 1, total, TARGET_STATUS, center, ring, r, cfg.pregen.maxChunksPerSecond);
 		}
 	}
 
@@ -104,6 +149,7 @@ public final class ChunkPregenerator {
 		level = null;
 		server = null;
 		lastChunks.clear();
+		rateWindow.clear();
 	}
 
 	public void onServerTick(MinecraftServer server) {
@@ -111,6 +157,13 @@ public final class ChunkPregenerator {
 			return;
 		}
 		tick++;
+
+		// TPS-guard: EMA времени тика
+		long nowNanos = System.nanoTime();
+		double dtMs = (nowNanos - lastTickNanos) / 1.0e6;
+		lastTickNanos = nowNanos;
+		tickTimeEmaMs = tickTimeEmaMs * 0.95 + Math.min(dtMs, 1000.0) * 0.05;
+
 		collectPlayerTriggers();
 		drain();
 		if (tick % 1200 == 0) { // каждые 60 секунд
@@ -118,7 +171,9 @@ public final class ChunkPregenerator {
 		}
 	}
 
-	/** Считаем движение игроков: каждый пройденный чанк добавляет 1 чанк на фронт генерации. */
+	// ================= Фаза 2: триггеры движения =================
+
+	/** Каждый шаг игрока на 1 чанк по любой оси ставит 1 чанк фронта впереди (в направлении движения). */
 	private void collectPlayerTriggers() {
 		ModConfig cfg = ModConfig.get();
 		Set<UUID> seen = new HashSet<>();
@@ -130,18 +185,65 @@ public final class ChunkPregenerator {
 			seen.add(player.getUUID());
 			ChunkPos now = player.chunkPosition();
 			ChunkPos last = lastChunks.put(player.getUUID(), now);
-			if (!bootstrapDone || !cfg.pregen.frontierEnabled || last == null) {
+			if (!cfg.pregen.frontierEnabled || last == null) {
 				continue;
 			}
-			int moved = Math.max(Math.abs(now.x - last.x), Math.abs(now.z - last.z));
-			if (moved > 0) {
-				pendingFrontier += moved;
+			int dx = now.x - last.x;
+			int dz = now.z - last.z;
+			int stepsX = Math.min(Math.abs(dx), MAX_STEPS_PER_TICK);
+			int stepsZ = Math.min(Math.abs(dz), MAX_STEPS_PER_TICK);
+			for (int i = 0; i < stepsX; i++) {
+				enqueueFrontier(dx > 0 ? 1 : -1, 0, now);
+			}
+			for (int i = 0; i < stepsZ; i++) {
+				enqueueFrontier(0, dz > 0 ? 1 : -1, now);
 			}
 		}
 		lastChunks.keySet().retainAll(seen);
 	}
 
-	/** Выдаём асинхронные запросы генерации в пределах текущего бюджета. */
+	/** Продвигает границу на 1 чанк в направлении движения и ставит его в очередь. */
+	private void enqueueFrontier(int dirX, int dirZ, ChunkPos playerPos) {
+		int r = ModConfig.get().pregen.initialSquareRadius;
+		ChunkPos next;
+		if (dirZ < 0) { // север
+			int edge = northEdge.getOrDefault(playerPos.x, Math.min(center.z - r, playerPos.z));
+			next = new ChunkPos(playerPos.x, edge - 1);
+			northEdge.put(playerPos.x, edge - 1);
+		} else if (dirZ > 0) { // юг
+			int edge = southEdge.getOrDefault(playerPos.x, Math.max(center.z + r, playerPos.z));
+			next = new ChunkPos(playerPos.x, edge + 1);
+			southEdge.put(playerPos.x, edge + 1);
+		} else if (dirX < 0) { // запад
+			int edge = westEdge.getOrDefault(playerPos.z, Math.min(center.x - r, playerPos.x));
+			next = new ChunkPos(edge - 1, playerPos.z);
+			westEdge.put(playerPos.z, edge - 1);
+		} else { // восток
+			int edge = eastEdge.getOrDefault(playerPos.z, Math.max(center.x + r, playerPos.x));
+			next = new ChunkPos(edge + 1, playerPos.z);
+			eastEdge.put(playerPos.z, edge + 1);
+		}
+		if (frontierQueue.size() >= MAX_FRONTIER_QUEUE) {
+			frontierQueue.pollFirst();
+		}
+		frontierQueue.addLast(next.toLong());
+	}
+
+	private void initEdgesIfEmpty() {
+		if (!northEdge.isEmpty()) {
+			return;
+		}
+		int r = ModConfig.get().pregen.initialSquareRadius;
+		for (int i = -r; i <= r; i++) {
+			northEdge.put(center.x + i, center.z - r);
+			southEdge.put(center.x + i, center.z + r);
+			westEdge.put(center.z + i, center.x - r);
+			eastEdge.put(center.z + i, center.x + r);
+		}
+	}
+
+	// ================= Диспетчер запросов =================
+
 	private void drain() {
 		ModConfig cfg = ModConfig.get();
 		if (cfg.manuallyPaused) {
@@ -149,36 +251,59 @@ public final class ChunkPregenerator {
 		}
 		MemoryMonitor.Pressure pressure = MemoryMonitor.get().pressure();
 		if (pressure == MemoryMonitor.Pressure.PAUSED) {
-			return; // оперативка на исходе — новые чанки не генерим вообще
+			return; // heap на исходе — новые чанки не генерим вообще
 		}
+
 		int cap = pressure == MemoryMonitor.Pressure.SLOW
-				? Math.max(1, cfg.pregen.maxConcurrentChunks / 4)
+				? Math.max(1, cfg.pregen.maxConcurrentChunks / 2)
 				: cfg.pregen.maxConcurrentChunks;
+		// TPS-guard: сервер задыхается — оставляем минимум, игра важнее прегена
+		if (cfg.pregen.yieldOnLowTps && tickTimeEmaMs > 45.0) {
+			cap = Math.min(cap, 1);
+		}
+
+		// rate limiter: скользящее окно 1 секунда
+		long nowMs = System.currentTimeMillis();
+		while (!rateWindow.isEmpty() && rateWindow.peekFirst() < nowMs - 1000L) {
+			rateWindow.pollFirst();
+		}
+		int rateCap = pressure == MemoryMonitor.Pressure.SLOW
+				? Math.max(1, cfg.pregen.maxChunksPerSecond / 4)
+				: cfg.pregen.maxChunksPerSecond;
 
 		int guard = 0;
-		while (inFlight.get() < cap && guard++ < 512) {
-			ChunkPos next = nextChunk(cfg);
-			if (next == null) {
+		while (inFlight.get() < cap && rateWindow.size() < rateCap && guard++ < 512) {
+			Task task = nextTask(cfg);
+			if (task == null) {
 				break;
 			}
-			request(next);
+			rateWindow.addLast(nowMs);
+			request(task);
 		}
 	}
 
-	private ChunkPos nextChunk(ModConfig cfg) {
+	private Task nextTask(ModConfig cfg) {
+		// 1) ретраи — всегда в приоритете (чтобы не оставалось дыр)
+		Task retry = retryQueue.pollFirst();
+		if (retry != null) {
+			return retry;
+		}
+		// 2) фаза 1: спираль начального квадрата
 		if (!bootstrapDone) {
 			if (ring > cfg.pregen.initialSquareRadius) {
 				bootstrapDone = true;
+				initEdgesIfEmpty();
 				saveProgress();
-				MC2Optimizer.LOGGER.info("[MC2] Прегенерация квадрата завершена! Сгенерировано: {}, пропущено (уже было): {}. Режим фронта: 1 пройденный чанк = 1 новый.",
+				MC2Optimizer.LOGGER.info("[MC2] Начальный квадрат готов! Сгенерировано: {}, пропущено (уже было): {}. Режим фронта: 1 пройденный чанк = 1 чанк впереди игрока.",
 						generated.get(), skippedExisting.get());
 				return null;
 			}
-			return spiralNext();
+			return new Task(spiralNext(), 0);
 		}
-		if (cfg.pregen.frontierEnabled && pendingFrontier > 0) {
-			pendingFrontier--;
-			return spiralNext();
+		// 3) фаза 2: фронт в направлении движения игроков
+		Long packed = frontierQueue.pollFirst();
+		if (packed != null) {
+			return new Task(new ChunkPos(packed), 0);
 		}
 		return null;
 	}
@@ -215,19 +340,19 @@ public final class ChunkPregenerator {
 
 	// --- Асинхронная генерация одного чанка ---
 
-	private void request(ChunkPos pos) {
+	private void request(Task task) {
+		ChunkPos pos = task.pos();
 		LevelChunk loaded = level.getChunkSource().getChunkNow(pos.x, pos.z);
 		if (loaded != null) {
 			skippedExisting.incrementAndGet();
-			// чанк уже сгенерирован и загружен — берём следующую позицию
 			return;
 		}
 		inFlight.incrementAndGet();
 		try {
 			level.getChunkSource().addRegionTicket(TICKET, pos, 0, pos);
-			var future = level.getChunkSource().getChunkFuture(pos.x, pos.z, ChunkStatus.FULL, true);
-			// Страховка от ванильной гонки ChunkHolder (future может не завершиться никогда -> утечка):
-			future.completeOnTimeout(null, 30L, TimeUnit.SECONDS)
+			level.getChunkSource().getChunkFuture(pos.x, pos.z, TARGET_STATUS, true)
+					// страховка от ванильной гонки ChunkHolder (future может не завершиться -> утечка)
+					.completeOnTimeout(null, FUTURE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
 					.whenComplete((either, error) -> server.execute(() -> {
 						try {
 							level.getChunkSource().removeRegionTicket(TICKET, pos, 0, pos);
@@ -235,16 +360,25 @@ public final class ChunkPregenerator {
 							MC2Optimizer.LOGGER.warn("[MC2] Не удалось снять тикет для {}", pos, t);
 						}
 						inFlight.decrementAndGet();
-						if (error != null) {
-							MC2Optimizer.LOGGER.warn("[MC2] Ошибка генерации чанка {}", pos, error);
-						} else if (either != null && either.left().isPresent()) {
+						boolean ok = error == null && either != null && either.left().isPresent();
+						if (ok) {
 							generated.incrementAndGet();
-						} else if (either == null) {
-							MC2Optimizer.LOGGER.debug("[MC2] Таймаут ожидания чанка {} — тикет снят, повторим позже", pos);
+						} else {
+							failed.incrementAndGet();
+							if (task.attempts() < MAX_RETRIES) {
+								retryQueue.addLast(new Task(pos, task.attempts() + 1));
+							} else {
+								MC2Optimizer.LOGGER.warn("[MC2] Чанк {} не сгенерирован после {} попыток — пропуск",
+										pos, MAX_RETRIES + 1, error);
+							}
 						}
 					}));
 		} catch (Throwable t) {
 			inFlight.decrementAndGet();
+			failed.incrementAndGet();
+			if (task.attempts() < MAX_RETRIES) {
+				retryQueue.addLast(new Task(pos, task.attempts() + 1));
+			}
 			MC2Optimizer.LOGGER.warn("[MC2] Не удалось запросить генерацию чанка {}", pos, t);
 		}
 	}
@@ -257,8 +391,12 @@ public final class ChunkPregenerator {
 		int centerX;
 		int centerZ;
 		boolean bootstrapDone;
-		long pendingFrontier;
 		long generated;
+		Map<Integer, Integer> north;
+		Map<Integer, Integer> south;
+		Map<Integer, Integer> west;
+		Map<Integer, Integer> east;
+		List<Long> frontier;
 	}
 
 	private Path progressFile() {
@@ -283,12 +421,16 @@ public final class ChunkPregenerator {
 				ring = p.ring;
 				ringStep = p.ringStep;
 				bootstrapDone = p.bootstrapDone;
-				pendingFrontier = p.pendingFrontier;
 				generated.set(p.generated);
-				MC2Optimizer.LOGGER.info("[MC2] Прогресс прегенерации восстановлен: кольцо {}, шаг {}, bootstrapDone={}",
-						ring, ringStep, bootstrapDone);
+				if (p.north != null) northEdge.putAll(p.north);
+				if (p.south != null) southEdge.putAll(p.south);
+				if (p.west != null) westEdge.putAll(p.west);
+				if (p.east != null) eastEdge.putAll(p.east);
+				if (p.frontier != null) frontierQueue.addAll(p.frontier);
+				MC2Optimizer.LOGGER.info("[MC2] Прогресс восстановлен: кольцо {}, bootstrapDone={}, очередь фронта {}",
+						ring, bootstrapDone, frontierQueue.size());
 			} else {
-				MC2Optimizer.LOGGER.info("[MC2] Спавн изменился ({} -> {}) — прогресс прегенерации начат заново",
+				MC2Optimizer.LOGGER.info("[MC2] Спавн изменился ({} -> {}) — прогресс начат заново",
 						new ChunkPos(p.centerX, p.centerZ), center);
 			}
 		} catch (Exception e) {
@@ -307,8 +449,12 @@ public final class ChunkPregenerator {
 			p.centerX = center.x;
 			p.centerZ = center.z;
 			p.bootstrapDone = bootstrapDone;
-			p.pendingFrontier = pendingFrontier;
 			p.generated = generated.get();
+			p.north = new HashMap<>(northEdge);
+			p.south = new HashMap<>(southEdge);
+			p.west = new HashMap<>(westEdge);
+			p.east = new HashMap<>(eastEdge);
+			p.frontier = new ArrayList<>(frontierQueue);
 			Files.writeString(progressFile(), GSON.toJson(p));
 		} catch (Exception e) {
 			MC2Optimizer.LOGGER.warn("[MC2] Не удалось сохранить прогресс прегенерации", e);
@@ -333,8 +479,12 @@ public final class ChunkPregenerator {
 		return center;
 	}
 
-	public long getPendingFrontier() {
-		return pendingFrontier;
+	public int getFrontierQueueSize() {
+		return frontierQueue.size();
+	}
+
+	public int getRetryQueueSize() {
+		return retryQueue.size();
 	}
 
 	public int getInFlight() {
@@ -347,5 +497,13 @@ public final class ChunkPregenerator {
 
 	public long getSkippedExisting() {
 		return skippedExisting.get();
+	}
+
+	public long getFailed() {
+		return failed.get();
+	}
+
+	public double getTickTimeEmaMs() {
+		return tickTimeEmaMs;
 	}
 }

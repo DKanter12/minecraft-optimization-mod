@@ -48,9 +48,9 @@ public final class MC2Commands {
 			return sb.toString();
 		}
 		double squareTotal = (double) (2 * radius + 1) * (2 * radius + 1);
-		sb.append(String.format(" Прегенерация: квадрат %dx%d вокруг %s%n", 2 * radius + 1, 2 * radius + 1, p.getCenter()));
+		sb.append(String.format(" Центр: %s | статус генерации: FEATURES%n", p.getCenter()));
 		if (p.isBootstrapDone()) {
-			sb.append("§a Фаза: ФРОНТ§r — 1 пройденный игроком чанк = 1 новый чанк\n");
+			sb.append("§a Фаза: ФРОНТ§r — 1 пройденный чанк = 1 чанк впереди игрока\n");
 		} else {
 			long ringsDone = 1;
 			for (int r = 1; r < p.getRing(); r++) {
@@ -59,11 +59,16 @@ public final class MC2Commands {
 			sb.append(String.format("§e Фаза: НАЧАЛЬНЫЙ КВАДРАТ§r — кольцо %d/%d (~%.1f%%)%n",
 					p.getRing(), radius, 100.0 * Math.min(1.0, ringsDone / squareTotal)));
 		}
-		sb.append(String.format(" В очереди фронта: %d | в работе: %d%n", p.getPendingFrontier(), p.getInFlight()));
-		sb.append(String.format(" Сгенерировано: %d | пропущено (уже было): %d%n", p.getGenerated(), p.getSkippedExisting()));
-		sb.append(String.format(" Память: %.1f%% -> %s%s%n",
+		sb.append(String.format(" Очередь фронта: %d | ретраи: %d | в работе: %d%n",
+				p.getFrontierQueueSize(), p.getRetryQueueSize(), p.getInFlight()));
+		sb.append(String.format(" Сгенерировано: %d | пропущено: %d | отказов: %d%n",
+				p.getGenerated(), p.getSkippedExisting(), p.getFailed()));
+		sb.append(String.format(" Память(heap): %.1f%% -> %s%s%n",
 				m.usage() * 100, m.pressure(),
 				cfg.manuallyPaused ? " §e(пауза вручную)§r" : ""));
+		sb.append(String.format(" Тик сервера: %.1fмс (EMA)%s%n",
+				p.getTickTimeEmaMs(),
+				cfg.pregen.yieldOnLowTps && p.getTickTimeEmaMs() > 45.0 ? " §e— преген урезан§r" : ""));
 		sb.append(String.format(" AI-троттлинг: %s | пропуск тиков сущностей: %s",
 				cfg.ai.throttleEnabled ? "§aвкл§r" : "§cвыкл§r",
 				cfg.entities.tickSkipEnabled ? "§aвкл§r" : "§cвыкл§r"));

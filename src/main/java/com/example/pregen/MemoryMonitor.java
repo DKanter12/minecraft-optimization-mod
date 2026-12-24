@@ -60,13 +60,15 @@ public final class MemoryMonitor {
 		while (running) {
 			try {
 				Pressure before = pressure.get();
-				double u = sample();
-				usage = u;
+				double raw = sample();
+				// EMA-сглаживание: пила GC в singleplayer давала ложные паузы на "в лоб" измерении
+				usage = usage == 0.0 ? raw : usage * 0.9 + raw * 0.1;
+				double u = usage;
 				ModConfig.PregenConfig cfg = ModConfig.get().pregen;
 				Pressure now = nextPressure(before, u, cfg.memorySlowThreshold, cfg.memoryPauseThreshold);
 				if (now != before) {
 					pressure.set(now);
-					MC2Optimizer.LOGGER.info("[MC2] Давление на память: {} (heap {}%)", now,
+					MC2Optimizer.LOGGER.info("[MC2] Давление на память: {} (heap {}%, сглаж.)", now,
 							String.format("%.1f", u * 100));
 				}
 				Thread.sleep(Math.max(200L, cfg.memorySampleIntervalMs));
