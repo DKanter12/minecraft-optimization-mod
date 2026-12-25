@@ -44,7 +44,8 @@ public class ModConfig {
 
 	/** Троттлинг AI мобов по расстоянию до ближайшего игрока. */
 	public static class AiConfig {
-		public boolean throttleEnabled = true;
+		// ВРЕМЕННО выключено: сейчас фокус только на чанках (красная зона). Включим обратно позже.
+		public boolean throttleEnabled = false;
 		/** До этой дистанции AI работает каждый тик (без потерь). */
 		public double nearDistance = 32;
 		/** Дальше этой дистанции AI работает с интервалом farInterval. */
@@ -57,7 +58,8 @@ public class ModConfig {
 
 	/** Пропуск тиков далёких сущностей (TPS-буст на сервере). */
 	public static class EntityConfig {
-		public boolean tickSkipEnabled = true;
+		// ВРЕМЕННО выключено: фокус на чанках. Включим обратно позже.
+		public boolean tickSkipEnabled = false;
 		/** До этой дистанции сущности тикают каждый тик. */
 		public double nearDistance = 64;
 		/** Граница между midInterval и farInterval. */
@@ -70,14 +72,16 @@ public class ModConfig {
 
 	/** Клиентские оптимизации FPS. */
 	public static class ClientConfig {
+		// ВРЕМЕННО выключено: фокус на чанках. Включим обратно позже.
 		/** Отсечение рендера далёких сущностей. */
-		public boolean entityCullingEnabled = true;
+		public boolean entityCullingEnabled = false;
 		/** Базовая дистанция отсечения (блоков). Мелкие сущности отсекаются раньше. */
 		public double entityCullDistance = 96;
 		/** Отсекать ли других игроков (по умолчанию нет, чтобы не ломать PvP). */
 		public boolean cullPlayers = false;
 		/** Кап частиц при низком FPS. */
-		public boolean particleCapEnabled = true;
+		// ВРЕМЕННО выключено: фокус на чанках.
+		public boolean particleCapEnabled = false;
 		/** Ниже этого FPS включается агрессивный кап частиц. */
 		public int particleFpsThreshold = 45;
 		/** Максимум частиц при низком FPS. */
