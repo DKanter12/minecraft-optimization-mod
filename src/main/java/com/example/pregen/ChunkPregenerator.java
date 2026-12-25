@@ -93,7 +93,7 @@ public final class ChunkPregenerator {
 			ChunkLevel.byStatus(FullChunkStatus.FULL) - ChunkLevel.byStatus(TARGET_STATUS);
 
 	private static final int MAX_RETRIES = 3;
-	private static final int MAX_FRONTIER_QUEUE = 4096;
+	private static final int MAX_FRONTIER_QUEUE = 32768;
 	private static final int MAX_STEPS_PER_TICK = 64; // защита от телепортов на 1000 чанков
 	private static final long FUTURE_TIMEOUT_SECONDS = 40L;
 
@@ -108,6 +108,10 @@ public final class ChunkPregenerator {
 	private MinecraftServer server;
 	private ServerLevel level;
 	private ChunkPos center = new ChunkPos(0, 0);
+
+	/** Радиус прорисовки (чанков view-distance) и радиус красной зоны = view + leadChunks. */
+	private int viewDistance = 12;
+	private int redRadius = 20;
 
 	// --- Фаза 1: спираль начального квадрата ---
 	private int ring = 0;
@@ -147,6 +151,10 @@ public final class ChunkPregenerator {
 		}
 		this.level = server.overworld();
 		this.center = new ChunkPos(level.getSharedSpawnPos());
+		this.viewDistance = cfg.pregen.viewDistanceOverride > 0
+				? cfg.pregen.viewDistanceOverride
+				: Math.max(2, server.getPlayerList().getViewDistance());
+		this.redRadius = this.viewDistance + Math.max(0, cfg.pregen.leadChunks);
 		loadProgress();
 		if (bootstrapDone) {
 			initEdgesIfEmpty();
@@ -158,11 +166,12 @@ public final class ChunkPregenerator {
 		int r = cfg.pregen.initialSquareRadius;
 		long total = (long) (2 * r + 1) * (2 * r + 1);
 		if (bootstrapDone) {
-			MC2Optimizer.LOGGER.info("[MC2] Квадрат {}x{} уже готов — режим фронта: 1 пройденный чанк = 1 чанк впереди игрока",
-					2 * r + 1, 2 * r + 1);
+			MC2Optimizer.LOGGER.info("[MC2] Квадрат {}x{} уже готов — фронт: сдвиг прорисовки на 1 чанк = новая полоса красной зоны (ширина {})",
+					2 * r + 1, 2 * r + 1, 2 * redRadius + 1);
 		} else {
-			MC2Optimizer.LOGGER.info("[MC2] Прегенерация: квадрат {}x{} ({} чанков, статус {}) вокруг спавна {}, кольцо {}/{}, лимит {} чанков/сек",
-					2 * r + 1, 2 * r + 1, total, TARGET_STATUS, center, ring, r, cfg.pregen.maxChunksPerSecond);
+			MC2Optimizer.LOGGER.info("[MC2] Прегенерация: квадрат {}x{} ({} чанков, статус {}) вокруг спавна {}, кольцо {}/{}; прорисовка {} + опережение {} = красная ширина {}; лимит {} чанков/сек",
+					2 * r + 1, 2 * r + 1, total, TARGET_STATUS, center, ring, r,
+					viewDistance, cfg.pregen.leadChunks, 2 * redRadius + 1, cfg.pregen.maxChunksPerSecond);
 		}
 	}
 
@@ -198,7 +207,7 @@ public final class ChunkPregenerator {
 
 	// ================= Фаза 2: триггеры движения =================
 
-	/** Каждый шаг игрока на 1 чанк по любой оси ставит 1 чанк фронта впереди (в направлении движения). */
+	/** Каждый шаг квадрата прорисовки на 1 чанк по оси => новая полоса красной зоны впереди (см. enqueueFrontier). */
 	private void collectPlayerTriggers() {
 		ModConfig cfg = ModConfig.get();
 		Set<UUID> seen = new HashSet<>();
@@ -227,31 +236,46 @@ public final class ChunkPregenerator {
 		lastChunks.keySet().retainAll(seen);
 	}
 
-	/** Продвигает границу на 1 чанк в направлении движения и ставит его в очередь. */
+	/**
+	 * Сдвиг квадрата прорисовки на 1 чанк в направлении (dirX,dirZ) => генерируем СООТВЕТСТВУЮЩУЮ
+	 * новую часть красной зоны: полосу шириной (2*redRadius+1) поперёк движения на том краю,
+	 * куда сдвинулась прорисовка. Красная всегда опережает жёлтую на leadChunks, подстилая диск.
+	 */
 	private void enqueueFrontier(int dirX, int dirZ, ChunkPos playerPos) {
 		int r = ModConfig.get().pregen.initialSquareRadius;
-		ChunkPos next;
-		if (dirZ < 0) { // север
-			int edge = northEdge.getOrDefault(playerPos.x, Math.min(center.z - r, playerPos.z));
-			next = new ChunkPos(playerPos.x, edge - 1);
-			northEdge.put(playerPos.x, edge - 1);
+		int R = redRadius;
+		if (dirZ < 0) { // север: новая строка по x в [player.x-R, player.x+R]
+			for (int x = playerPos.x - R; x <= playerPos.x + R; x++) {
+				int edge = northEdge.getOrDefault(x, Math.min(center.z - r, playerPos.z));
+				northEdge.put(x, edge - 1);
+				enqueue(new ChunkPos(x, edge - 1));
+			}
 		} else if (dirZ > 0) { // юг
-			int edge = southEdge.getOrDefault(playerPos.x, Math.max(center.z + r, playerPos.z));
-			next = new ChunkPos(playerPos.x, edge + 1);
-			southEdge.put(playerPos.x, edge + 1);
-		} else if (dirX < 0) { // запад
-			int edge = westEdge.getOrDefault(playerPos.z, Math.min(center.x - r, playerPos.x));
-			next = new ChunkPos(edge - 1, playerPos.z);
-			westEdge.put(playerPos.z, edge - 1);
+			for (int x = playerPos.x - R; x <= playerPos.x + R; x++) {
+				int edge = southEdge.getOrDefault(x, Math.max(center.z + r, playerPos.z));
+				southEdge.put(x, edge + 1);
+				enqueue(new ChunkPos(x, edge + 1));
+			}
+		} else if (dirX < 0) { // запад: новая колонка по z в [player.z-R, player.z+R]
+			for (int z = playerPos.z - R; z <= playerPos.z + R; z++) {
+				int edge = westEdge.getOrDefault(z, Math.min(center.x - r, playerPos.x));
+				westEdge.put(z, edge - 1);
+				enqueue(new ChunkPos(edge - 1, z));
+			}
 		} else { // восток
-			int edge = eastEdge.getOrDefault(playerPos.z, Math.max(center.x + r, playerPos.x));
-			next = new ChunkPos(edge + 1, playerPos.z);
-			eastEdge.put(playerPos.z, edge + 1);
+			for (int z = playerPos.z - R; z <= playerPos.z + R; z++) {
+				int edge = eastEdge.getOrDefault(z, Math.max(center.x + r, playerPos.x));
+				eastEdge.put(z, edge + 1);
+				enqueue(new ChunkPos(edge + 1, z));
+			}
 		}
+	}
+
+	private void enqueue(ChunkPos pos) {
 		if (frontierQueue.size() >= MAX_FRONTIER_QUEUE) {
 			frontierQueue.pollFirst();
 		}
-		frontierQueue.addLast(next.toLong());
+		frontierQueue.addLast(pos.toLong());
 	}
 
 	private void initEdgesIfEmpty() {
