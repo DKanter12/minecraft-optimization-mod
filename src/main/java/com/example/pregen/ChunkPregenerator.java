@@ -109,9 +109,9 @@ public final class ChunkPregenerator {
 	private ServerLevel level;
 	private ChunkPos center = new ChunkPos(0, 0);
 
-	/** Радиус прорисовки (чанков view-distance) и радиус красной зоны = view + leadChunks. */
+	/** Радиус прорисовки (чанков view-distance) и радиус красной зоны = view + 1 + leadChunks. */
 	private int viewDistance = 12;
-	private int redRadius = 20;
+	private int redRadius = 21;
 
 	// --- Фаза 1: спираль начального квадрата ---
 	private int ring = 0;
@@ -151,10 +151,7 @@ public final class ChunkPregenerator {
 		}
 		this.level = server.overworld();
 		this.center = new ChunkPos(level.getSharedSpawnPos());
-		this.viewDistance = cfg.pregen.viewDistanceOverride > 0
-				? cfg.pregen.viewDistanceOverride
-				: Math.max(2, server.getPlayerList().getViewDistance());
-		this.redRadius = this.viewDistance + Math.max(0, cfg.pregen.leadChunks);
+		refreshRadii();
 		loadProgress();
 		if (bootstrapDone) {
 			initEdgesIfEmpty();
@@ -169,7 +166,7 @@ public final class ChunkPregenerator {
 			MC2Optimizer.LOGGER.info("[MC2] Квадрат {}x{} уже готов — фронт: сдвиг прорисовки на 1 чанк = новая полоса красной зоны (ширина {})",
 					2 * r + 1, 2 * r + 1, 2 * redRadius + 1);
 		} else {
-			MC2Optimizer.LOGGER.info("[MC2] Прегенерация: квадрат {}x{} ({} чанков, статус {}) вокруг спавна {}, кольцо {}/{}; прорисовка {} + опережение {} = красная ширина {}; лимит {} чанков/сек",
+			MC2Optimizer.LOGGER.info("[MC2] Прегенерация: квадрат {}x{} ({} чанков, статус {}) вокруг спавна {}, кольцо {}/{}; прорисовка {} +1 + опережение {} = красная ширина {}; лимит {} чанков/сек",
 					2 * r + 1, 2 * r + 1, total, TARGET_STATUS, center, ring, r,
 					viewDistance, cfg.pregen.leadChunks, 2 * redRadius + 1, cfg.pregen.maxChunksPerSecond);
 		}
@@ -186,11 +183,27 @@ public final class ChunkPregenerator {
 		rateWindow.clear();
 	}
 
+	/**
+	 * Радиус красной зоны. База — серверный view-distance (в ванилле 1.20.1 он один на всех,
+	 * per-player нет; в singleplayer = render distance). +1 покрывает осевое протяжение
+	 * «скруглённого квадрата» прорисовки (vanilla isChunkInRange тянется до vd+1 по осям).
+	 * leadChunks — опережение на время генерации/скорость игрока. Пересчитываем каждый тик,
+	 * чтобы красная росла при увеличении прорисовки в рантайме.
+	 */
+	private void refreshRadii() {
+		ModConfig.PregenConfig cfg = ModConfig.get().pregen;
+		this.viewDistance = cfg.viewDistanceOverride > 0
+				? cfg.viewDistanceOverride
+				: Math.max(2, server.getPlayerList().getViewDistance());
+		this.redRadius = this.viewDistance + 1 + Math.max(0, cfg.leadChunks);
+	}
+
 	public void onServerTick(MinecraftServer server) {
 		if (!active || level == null) {
 			return;
 		}
 		tick++;
+		refreshRadii(); // реагируем на смену view-distance в рантайме
 
 		// TPS-guard: EMA времени тика
 		long nowNanos = System.nanoTime();
