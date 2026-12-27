@@ -91,17 +91,12 @@ public class ModConfig {
 		public int particleFpsThreshold = 45;
 		/** Максимум частиц при низком FPS. */
 		public int particleCap = 1500;
-		/** ЭКСПЕРИМЕНТАЛЬНО (opt-in): окклюзионный кulling скрытых подземных секций блоков.
-		 *  Видимая поверхность + оболочка вокруг неё сохраняются (текстуры соседей при копании готовы). */
-		public boolean blockOcclusionCulling = false;
-		/** Период пересчёта кэша окклюзии, тиков (реакция на изменения мира). */
-		public int occlusionRefreshTicks = 40;
 	}
 
-	/** Мастер-переключатель ОТДЕЛЬНОГО модуля «оптимизация ванилы» (AI-троттлинг, пропуск тиков
-	 *  сущностей, клиентский кulling, кап частиц). НЕ зависит от pregen.enabled — чанки и
-	 *  ванилла-оптимизации включаются/выключаются независимо. */
-	public boolean vanillaOptimizations = true;
+	/** Мастер-переключатель модуля «оптимизация ванилы/FPS» (AI-троттлинг, пропуск тиков сущностей,
+	 *  клиентский кulling, кап частиц). ПО УМОЛЧАНИЮ ВЫКЛ — сейчас мод про ТОЛЬКО ЧАНКИ.
+	 *  НЕ зависит от pregen.enabled; включается отдельно при желании. */
+	public boolean vanillaOptimizations = false;
 
 	public PregenConfig pregen = new PregenConfig();
 	public AiConfig ai = new AiConfig();
