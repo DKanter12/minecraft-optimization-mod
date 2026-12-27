@@ -23,8 +23,11 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -50,6 +53,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * Если край уже дальше — НИЧЕГО не делаем; если не хватает — догенерируем только недостающую
  * полосу (полуширина = прорисовка+1) на том краю. Красная всегда опережает жёлтую на 64,
  * игрок всегда внутри готовой на диске территории. Без имитации «как игрок грузит чанк».
+ *
+ * Телепорт в неизведанное: сначала ВАНИЛА догружает ближайшие чанки вокруг новой точки
+ * (pregen на паузе, старая очередь сброшена), и только когда ванильная прорисовка вокруг
+ * точки готова — возобновляем красную зону 64+ (vanillaFirstOnTeleport).
  *
  * Ключевое для красной зоны: после генерации тикет снимается и чанк ВЫГРУЖАЕТСЯ
  * из памяти, оставаясь на диске (статус features). Мы НЕ держим красную зону в RAM —
@@ -93,6 +100,13 @@ public final class ChunkPregenerator {
 	private static final int MAX_RETRIES = 3;
 	private static final int MAX_FRONTIER_QUEUE = 32768;
 	private static final long FUTURE_TIMEOUT_SECONDS = 40L;
+	/** Сколько тиков ждём ванильную прогрузку после телепорта, прежде чем возобновить преген принудительно. */
+	private static final int DEFER_TIMEOUT_TICKS = 200;
+
+	// --- teleport: vanilla-first ---
+	private boolean deferPreGen = false;
+	private ChunkPos deferCenter = null;
+	private int deferTicks = 0;
 
 	public static ChunkPregenerator get() {
 		return INSTANCE;
@@ -125,6 +139,7 @@ public final class ChunkPregenerator {
 
 	// --- Ретраи, счётчики, rate limit ---
 	private final ArrayDeque<Task> retryQueue = new ArrayDeque<>();
+	private final Map<UUID, ChunkPos> lastPos = new HashMap<>();
 	private final AtomicInteger inFlight = new AtomicInteger();
 	private final AtomicLong generated = new AtomicLong();
 	private final AtomicLong skippedExisting = new AtomicLong();
@@ -175,6 +190,9 @@ public final class ChunkPregenerator {
 		active = false;
 		level = null;
 		server = null;
+		lastPos.clear();
+		deferPreGen = false;
+		deferCenter = null;
 		rateWindow.clear();
 	}
 
@@ -206,11 +224,70 @@ public final class ChunkPregenerator {
 		lastTickNanos = nowNanos;
 		tickTimeEmaMs = tickTimeEmaMs * 0.95 + Math.min(dtMs, 1000.0) * 0.05;
 
-		maintainMargins();
-		drain();
+		detectTeleports();
+		if (deferPreGen) {
+			deferTicks++;
+			if (vanillaReady(deferCenter) || deferTicks > DEFER_TIMEOUT_TICKS) {
+				deferPreGen = false;
+				MC2Optimizer.LOGGER.info("[MC2] Ванильная прогрузка вокруг {} готова — возобновляю преген красной зоны (64+)", deferCenter);
+			}
+		}
+		if (!deferPreGen) {
+			maintainMargins();
+			drain();
+		}
 		if (tick % 1200 == 0) { // каждые 60 секунд
 			saveProgress();
 		}
+	}
+
+	/**
+	 * Детект телепорта/большого прыжка в неизведанное: если игрок сместился больше чем на
+	 * view-distance за тик — сначала отдаём ваниле догрузку ближайших чанков вокруг новой
+	 * точки (pregen на паузе, старая очередь сброшена), и только потом возобновляем 64+.
+	 */
+	private void detectTeleports() {
+		ModConfig cfg = ModConfig.get();
+		int threshold = Math.max(4, viewDistance);
+		Set<UUID> seen = new HashSet<>();
+		for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+			if (player.level() != level) {
+				lastPos.remove(player.getUUID());
+				continue;
+			}
+			seen.add(player.getUUID());
+			ChunkPos now = player.chunkPosition();
+			ChunkPos last = lastPos.put(player.getUUID(), now);
+			if (last == null) {
+				continue;
+			}
+			int jump = Math.max(Math.abs(now.x - last.x), Math.abs(now.z - last.z));
+			if (cfg.pregen.vanillaFirstOnTeleport && jump > threshold) {
+				deferPreGen = true;
+				deferCenter = now;
+				deferTicks = 0;
+				frontierQueue.clear();
+				retryQueue.clear();
+				MC2Optimizer.LOGGER.info("[MC2] Прыжок на {} чанков (телепорт?) — сначала ванильная прогрузка вокруг {}, преген на паузе", jump, now);
+			}
+		}
+		lastPos.keySet().retainAll(seen);
+	}
+
+	/** Готова ли ванильная прогрузка вокруг точки: все чанки в радиусе view загружены (FULL). */
+	private boolean vanillaReady(ChunkPos c) {
+		if (c == null) {
+			return true;
+		}
+		int r = Math.max(2, viewDistance);
+		for (int dx = -r; dx <= r; dx++) {
+			for (int dz = -r; dz <= r; dz++) {
+				if (level.getChunkSource().getChunkNow(c.x + dx, c.z + dz) == null) {
+					return false;
+				}
+			}
+		}
+		return true;
 	}
 
 	// ================= Фаза 2: поддержание запаса красной зоны =================
