@@ -51,10 +51,9 @@ public class ModConfig {
 		public long memorySampleIntervalMs = 1000;
 	}
 
-	/** Троттлинг AI мобов по расстоянию до ближайшего игрока. */
+	/** Троттлинг AI мобов по расстоянию до ближайшего игрока (модуль vanilla). */
 	public static class AiConfig {
-		// ВРЕМЕННО выключено: сейчас фокус только на чанках (красная зона). Включим обратно позже.
-		public boolean throttleEnabled = false;
+		public boolean throttleEnabled = true;
 		/** До этой дистанции AI работает каждый тик (без потерь). */
 		public double nearDistance = 32;
 		/** Дальше этой дистанции AI работает с интервалом farInterval. */
@@ -65,10 +64,9 @@ public class ModConfig {
 		public int farInterval = 4;
 	}
 
-	/** Пропуск тиков далёких сущностей (TPS-буст на сервере). */
+	/** Пропуск тиков далёких сущностей (TPS-буст, модуль vanilla). */
 	public static class EntityConfig {
-		// ВРЕМЕННО выключено: фокус на чанках. Включим обратно позже.
-		public boolean tickSkipEnabled = false;
+		public boolean tickSkipEnabled = true;
 		/** До этой дистанции сущности тикают каждый тик. */
 		public double nearDistance = 64;
 		/** Граница между midInterval и farInterval. */
@@ -79,23 +77,26 @@ public class ModConfig {
 		public int farInterval = 4;
 	}
 
-	/** Клиентские оптимизации FPS. */
+	/** Клиентские оптимизации FPS (модуль vanilla). */
 	public static class ClientConfig {
-		// ВРЕМЕННО выключено: фокус на чанках. Включим обратно позже.
 		/** Отсечение рендера далёких сущностей. */
-		public boolean entityCullingEnabled = false;
+		public boolean entityCullingEnabled = true;
 		/** Базовая дистанция отсечения (блоков). Мелкие сущности отсекаются раньше. */
 		public double entityCullDistance = 96;
 		/** Отсекать ли других игроков (по умолчанию нет, чтобы не ломать PvP). */
 		public boolean cullPlayers = false;
 		/** Кап частиц при низком FPS. */
-		// ВРЕМЕННО выключено: фокус на чанках.
-		public boolean particleCapEnabled = false;
+		public boolean particleCapEnabled = true;
 		/** Ниже этого FPS включается агрессивный кап частиц. */
 		public int particleFpsThreshold = 45;
 		/** Максимум частиц при низком FPS. */
 		public int particleCap = 1500;
 	}
+
+	/** Мастер-переключатель ОТДЕЛЬНОГО модуля «оптимизация ванилы» (AI-троттлинг, пропуск тиков
+	 *  сущностей, клиентский кulling, кап частиц). НЕ зависит от pregen.enabled — чанки и
+	 *  ванилла-оптимизации включаются/выключаются независимо. */
+	public boolean vanillaOptimizations = true;
 
 	public PregenConfig pregen = new PregenConfig();
 	public AiConfig ai = new AiConfig();

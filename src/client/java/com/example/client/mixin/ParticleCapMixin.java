@@ -31,6 +31,9 @@ public class ParticleCapMixin {
 
 	@Inject(method = "tick", at = @At("HEAD"))
 	private void mc2$capParticles(CallbackInfo ci) {
+		if (!ModConfig.get().vanillaOptimizations) {
+			return;
+		}
 		ModConfig.ClientConfig cfg = ModConfig.get().client;
 		if (!cfg.particleCapEnabled) {
 			return;

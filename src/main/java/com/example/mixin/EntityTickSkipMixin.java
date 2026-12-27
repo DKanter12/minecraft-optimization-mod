@@ -37,6 +37,9 @@ public abstract class EntityTickSkipMixin {
 
 	@Inject(method = "tickNonPassenger", at = @At("HEAD"), cancellable = true)
 	private void mc2$skipDistantTicks(Entity entity, CallbackInfo ci) {
+		if (!ModConfig.get().vanillaOptimizations) {
+			return;
+		}
 		ModConfig.EntityConfig cfg = ModConfig.get().entities;
 		if (!cfg.tickSkipEnabled || entity instanceof Player) {
 			return;

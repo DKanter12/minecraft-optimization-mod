@@ -28,6 +28,9 @@ public abstract class MobAiThrottleMixin {
 
 	@Inject(method = "serverAiStep", at = @At("HEAD"), cancellable = true)
 	private void mc2$throttleAi(CallbackInfo ci) {
+		if (!ModConfig.get().vanillaOptimizations) {
+			return;
+		}
 		ModConfig.AiConfig cfg = ModConfig.get().ai;
 		if (!cfg.throttleEnabled) {
 			return;
