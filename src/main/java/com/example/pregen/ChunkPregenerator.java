@@ -179,7 +179,7 @@ public final class ChunkPregenerator {
 		} else {
 			MC2Optimizer.LOGGER.info("[MC2] Прегенерация: стартовый квадрат {}x{} ({} чанков, статус {}) вокруг спавна {}, кольцо {}/{}; опережение красной {} чанков, полоса шириной {}; лимит {} чанков/сек",
 					2 * r + 1, 2 * r + 1, total, TARGET_STATUS, center, ring, r,
-					redRadius, 2 * (viewDistance + 1) + 1, cfg.pregen.maxChunksPerSecond);
+					redRadius, 2 * (viewDistance + 1) + 1, resolveRate(cfg.pregen));
 		}
 	}
 
@@ -306,7 +306,6 @@ public final class ChunkPregenerator {
 		}
 		int lead = redRadius;         // насколько красный опережает игрока (64)
 		int cross = viewDistance + 1; // полуширина полосы = прорисовка (+1 осевое протяжение)
-		int r0 = cfg.pregen.initialSquareRadius;
 		for (ServerPlayer player : server.getPlayerList().getPlayers()) {
 			if (player.level() != level) {
 				continue;
@@ -367,6 +366,18 @@ public final class ChunkPregenerator {
 
 	// ================= Диспетчер запросов =================
 
+	/** Конкурентность: конфиг >0 = вручную, иначе auto от CPU (clamp 4..16). */
+	private static int resolveConc(ModConfig.PregenConfig cfg) {
+		return cfg.maxConcurrentChunks > 0
+				? cfg.maxConcurrentChunks
+				: Math.max(4, Math.min(16, Runtime.getRuntime().availableProcessors() - 2));
+	}
+
+	/** Rate (чанков/сек): конфиг >0 = вручную, иначе concurrency*10. */
+	private static int resolveRate(ModConfig.PregenConfig cfg) {
+		return cfg.maxChunksPerSecond > 0 ? cfg.maxChunksPerSecond : resolveConc(cfg) * 10;
+	}
+
 	private void drain() {
 		ModConfig cfg = ModConfig.get();
 		if (cfg.manuallyPaused) {
@@ -377,9 +388,13 @@ public final class ChunkPregenerator {
 			return; // heap на исходе — новые чанки не генерим вообще
 		}
 
+		// Авто-масштаб под железо: 0 в конфиге = auto (от числа CPU). Больше worker-потоков = быстрее преген.
+		int baseConc = resolveConc(cfg.pregen);
+		int baseRate = resolveRate(cfg.pregen);
+
 		int cap = pressure == MemoryMonitor.Pressure.SLOW
-				? Math.max(1, cfg.pregen.maxConcurrentChunks / 2)
-				: cfg.pregen.maxConcurrentChunks;
+				? Math.max(1, baseConc / 2)
+				: baseConc;
 		// TPS-guard: сервер задыхается — оставляем минимум, игра важнее прегена
 		if (cfg.pregen.yieldOnLowTps && tickTimeEmaMs > 45.0) {
 			cap = Math.min(cap, 1);
@@ -391,8 +406,8 @@ public final class ChunkPregenerator {
 			rateWindow.pollFirst();
 		}
 		int rateCap = pressure == MemoryMonitor.Pressure.SLOW
-				? Math.max(1, cfg.pregen.maxChunksPerSecond / 4)
-				: cfg.pregen.maxChunksPerSecond;
+				? Math.max(1, baseRate / 4)
+				: baseRate;
 
 		int guard = 0;
 		while (inFlight.get() < cap && rateWindow.size() < rateCap && guard++ < 512) {
@@ -474,6 +489,8 @@ public final class ChunkPregenerator {
 		inFlight.incrementAndGet();
 		// duck-typing: ServerChunkCache реализует accessor через mixin
 		ServerChunkCacheAccessor accessor = (ServerChunkCacheAccessor) source;
+		// локальные ссылки: после остановки мира поля обнулятся, колбэк не должен NPE
+		final MinecraftServer srv = server;
 		try {
 			// Тикет уровня FEATURES (34) держит чанк "вхолодную": террейн+декор, без света/спавна/
 			// FULL-конверсии и без симуляции. Снимем его, как только генерация завершится.
@@ -483,24 +500,27 @@ public final class ChunkPregenerator {
 			accessor.mc2$getChunkFutureMainThread(pos.x, pos.z, TARGET_STATUS, true)
 					// страховка от ванильной гонки ChunkHolder (future может не завершиться -> утечка)
 					.completeOnTimeout(null, FUTURE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-					.whenComplete((either, error) -> server.execute(() -> {
+					.whenComplete((either, error) -> srv.execute(() -> {
 						try {
-							source.removeRegionTicket(TICKET, pos, PREGEN_TICKET_DISTANCE, pos);
-						} catch (Throwable t) {
-							MC2Optimizer.LOGGER.warn("[MC2] Не удалось снять тикет для {}", pos, t);
-						}
-						inFlight.decrementAndGet();
-						boolean ok = error == null && either != null && either.left().isPresent();
-						if (ok) {
-							generated.incrementAndGet();
-						} else {
-							failed.incrementAndGet();
-							if (task.attempts() < MAX_RETRIES) {
-								retryQueue.addLast(new Task(pos, task.attempts() + 1));
-							} else {
-								MC2Optimizer.LOGGER.warn("[MC2] Чанк {} не сгенерирован после {} попыток — пропуск",
-										pos, MAX_RETRIES + 1, error);
+							try {
+								source.removeRegionTicket(TICKET, pos, PREGEN_TICKET_DISTANCE, pos);
+							} catch (Throwable t) {
+								MC2Optimizer.LOGGER.warn("[MC2] Не удалось снять тикет для {}", pos, t);
 							}
+							boolean ok = error == null && either != null && either.left().isPresent();
+							if (ok) {
+								generated.incrementAndGet();
+							} else {
+								failed.incrementAndGet();
+								if (task.attempts() < MAX_RETRIES) {
+									retryQueue.addLast(new Task(pos, task.attempts() + 1));
+								} else {
+									MC2Optimizer.LOGGER.warn("[MC2] Чанк {} не сгенерирован после {} попыток — пропуск",
+											pos, MAX_RETRIES + 1, error);
+								}
+							}
+						} finally {
+							inFlight.decrementAndGet(); // всегда, даже при исключении
 						}
 					}));
 		} catch (Throwable t) {

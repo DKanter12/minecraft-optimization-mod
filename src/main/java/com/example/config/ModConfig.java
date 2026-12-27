@@ -26,10 +26,10 @@ public class ModConfig {
 		public boolean enabled = true;
 		/** Радиус стартового квадрата (в чанках) вокруг спавна при создании мира. 32 => ~64x64 чанков. */
 		public int initialSquareRadius = 32;
-		/** Сколько чанков может генерироваться одновременно (при NORMAL-давлении на память). */
-		public int maxConcurrentChunks = 6;
-		/** Лимит скорости прегенерации, чанков в секунду (скользящее окно). */
-		public int maxChunksPerSecond = 40;
+		/** Сколько чанков генерировать одновременно. 0 = auto (от числа CPU, clamp 4..16). */
+		public int maxConcurrentChunks = 0;
+		/** Лимит скорости прегенерации, чанков/сек. 0 = auto (concurrency*10). */
+		public int maxChunksPerSecond = 0;
 		/** Если сервер не держит TPS (тик > 45мс), урезать прегенерацию до минимума. */
 		public boolean yieldOnLowTps = true;
 		/** Принцип "сдвиг квадрата прорисовки на 1 чанк = генерится соответствующая новая часть красной зоны". */
